@@ -9,39 +9,24 @@ load("Data/Clean/rental_value.rda")
 # ==== PREP ====================================================================
 
 rental_value_box_cache = rental_value |> 
-  filter(county %in% c("BOX ELDER", "CACHE"))
+  filter(county %in% c("Box Elder", "Cache")) |> 
+  mutate(measure = case_when(
+    county == "Box Elder" ~ "Box Elder Rental Value",
+    county == "Cache" ~ "Cache Rental Value"
+  )) |> 
+  select(year, measure, value = rental_value_depletion)
   
 # Combine NRTW and rental value in one df
 water_value = nrtw |> 
-  select(year, value = nrtw_depletion, ) |> 
+  select(year, value = nrtw_depletion) |> 
   mutate(measure = "Northern Utah Alfalfa NRTW") |> 
-  rbind(rental_value) |> 
+  rbind(rental_value_box_cache) |> 
   mutate(measure = factor(measure, levels = c(
     "Northern Utah Alfalfa NRTW",
     "Box Elder Rental Value",
     "Cache Rental Value")))
 
 # ==== PLOT ====================================================================
-
-
-
-
-
-
-
-
-
-# ==== PLOT ====================================================================
-
-# Combine NRTW and rental value in one df
-water_value = nrtw |> 
-  select(year, value = nrtw_depletion, ) |> 
-  mutate(measure = "Northern Utah Alfalfa NRTW") |> 
-  rbind(cash_rents) |> 
-  mutate(measure = factor(measure, levels = c(
-    "Northern Utah Alfalfa NRTW",
-    "Box Elder Rental Value",
-    "Cache Rental Value")))
 
 water_value_plot = ggplot(water_value, aes(x = year, y = value, color = measure)) +
   geom_line(size = 0.8) +
@@ -93,7 +78,7 @@ water_value_plot
 
 # Save plot
 ggsave(
-  "water_value_plot.png", 
+  "Figures/water_value_plot.png", 
   plot = water_value_plot,
   dpi = 500,
   width = 16.5,
