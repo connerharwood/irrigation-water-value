@@ -12,6 +12,8 @@ library(sf)
 # QuickStats: Survey -> Economics -> Expenses -> Rent -> County -> Utah -> -> 2025-2018
 cash_rents_raw = read_csv("Data/Raw/cash_rents.csv")
 
+mt_cash_rents_raw = read_csv("Data/Raw/mt_cash_rents.csv")
+
 # Load GSL subbasins
 gsl_basin = st_read("Data/Raw/GSL Basin/GSLSubbasins.shp") |>
   st_make_valid() |> 
@@ -106,6 +108,31 @@ rental_value = cash_rents_raw |>
     rental_value_depletion = rental_value / depletion_ft
   ) |> 
   right_join(combos, by = c("year", "county"))
+
+# Calculate rental value of water per acre for each county and year
+mt_rental_value = mt_cash_rents_raw |> 
+  mutate(County = str_to_title(County), Value = as.character(Value)) |> 
+  # Pivot to wide format
+  pivot_wider(
+    id_cols = c(Year, County),
+    names_from = `Data Item`,
+    values_from = Value
+  ) |> 
+  # Select and rename needed variables
+  select(
+    year = Year, 
+    county = County,
+    irrigated_rent = `RENT, CASH, CROPLAND, IRRIGATED - EXPENSE, MEASURED IN $ / ACRE`,
+    nonirrigated_rent = `RENT, CASH, CROPLAND, NON-IRRIGATED - EXPENSE, MEASURED IN $ / ACRE`
+  ) |> 
+  # Calculate rental value of water in ag
+  mutate(
+    irrigated_rent = as.character(irrigated_rent),
+    nonirrigated_rent = as.character(nonirrigated_rent),
+    irrigated_rent = if_else(irrigated_rent == "NULL", NA, irrigated_rent) |> as.numeric(),
+    nonirrigated_rent = if_else(nonirrigated_rent == "NULL", NA, nonirrigated_rent) |> as.numeric(),
+    rental_value = irrigated_rent - nonirrigated_rent
+  )
 
 # ==== SAVE ====================================================================
 
