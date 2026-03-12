@@ -5,20 +5,19 @@
 
 library(tidyverse)
 library(sf)
+library(rnassqs)
+
+# NASS QuickStats API key
+nassqs_api = readLines("Data/Raw/nassqs_api")
+nassqs_auth(key = nassqs_api)
 
 # ==== LOAD ====================================================================
 
-# Load 2025 Utah county cash rents
-# QuickStats: Survey -> Economics -> Expenses -> Rent -> County -> Utah -> -> 2025-2018
-cash_rents_raw = read_csv("Data/Raw/cash_rents.csv")
-
-mt_cash_rents_raw = read_csv("Data/Raw/mt_cash_rents.csv")
-
 # Load GSL subbasins
 gsl_basin = st_read("Data/Raw/GSL Basin/GSLSubbasins.shp") |>
+  filter(Name != "Strawberry") |> 
   st_make_valid() |> 
-  st_transform(crs = 26912) |> 
-  filter(Name != "Strawberry")
+  st_transform(crs = 26912)
 
 # Load GSL Basin counties
 counties = st_read("Data/Raw/Counties/Counties.shp") |> 
@@ -26,8 +25,19 @@ counties = st_read("Data/Raw/Counties/Counties.shp") |>
   st_transform(crs = 26912) |> 
   st_filter(gsl_basin, .predicate = st_intersects) |> 
   st_drop_geometry() |> 
-  mutate(county = str_to_title(NAME)) |> 
-  select(county)
+  filter(!NAME %in% c("CARBON", "DUCHESNE"))
+
+cash_rents_raw = nassqs(
+  short_desc = c(
+    "RENT, CASH, CROPLAND, IRRIGATED - EXPENSE, MEASURED IN $ / ACRE",
+    "RENT, CASH, CROPLAND, NON-IRRIGATED - EXPENSE, MEASURED IN $ / ACRE"
+  ),
+  state_name = "UTAH",
+  county_name = c(counties$NAME),
+  freq_desc = "ANNUAL",
+  year = c(2017:2024),
+  as = "data.frame"
+)
 
 # Load GSL Basin fields
 fields = st_read("../Jacobs Method/Data/Clean/fields_panel.gpkg") |> 
@@ -41,97 +51,63 @@ load("../Jacobs Method/Data/Clean/depletion_annual.rda")
 
 # Annual depletion of GSL Basin fields
 depletion_base = depletion_annual |>
-  filter(id %in% fields$id)
-
-# 1) County-year medians for counties that exist in depletion data (2018–2024)
-county_depletion_18_24 = depletion_base |>
-  group_by(county, year) |>
-  summarize(depletion_ft = median(depletion_ft, na.rm = TRUE), .groups = "drop")
-
-# County 2025 = median of that county's 2018–2024 annual medians
-county_depletion = county_depletion_18_24 |>
-  group_by(county) |>
-  summarize(depletion_ft = median(depletion_ft, na.rm = TRUE), .groups = "drop") |>
-  mutate(year = 2025) |> 
-  bind_rows(county_depletion_18_24)
-
-# 2) Fallback (overall) yearly medians (2018–2024)
-basin_depletion = depletion_base |>
-  group_by(year) |>
-  summarize(depletion_ft = median(depletion_ft, na.rm = TRUE), .groups = "drop") |> 
-  bind_rows(tibble(
-    year = 2025,
-    depletion_ft = median(basin_depletion_18_24$depletion_ft, na.rm = TRUE)
-  ))
-
-# 3) Full county-year grid, then fill: county-specific if available else overall fallback
-depletion = expand_grid(
-  year = 2018:2025,
-  county = unique(counties$county)
-) |>
-  left_join(county_depletion, by = c("year", "county")) |>
-  left_join(basin_depletion |> rename(depletion_ft_fallback = depletion_ft), by = "year") |>
-  mutate(depletion_ft = coalesce(depletion_ft, depletion_ft_fallback)) |>
-  select(year, county, depletion_ft) |>
-  arrange(county, year)
+  filter(
+    id %in% fields$id, 
+    crop != "Fallow/Idle",
+    land_use_group %in% c("Active IR", "SubIRR", NA)
+  )
 
 # Expand to all combos of counties and years
 combos = expand_grid(
-  year = 2017:2025,
-  county = unique(counties$county)
+  year = 2017:2024,
+  county = c(unique(counties$NAME) |> str_to_title(), "GSL Basin")
 )
 
-# Calculate rental value of water per acre for each county and year
-rental_value = cash_rents_raw |> 
-  mutate(County = str_to_title(County)) |> 
-  # Filter to GSL Basin counties
-  filter(County %in% counties$county) |>
-  # Merge with county-year depletion
-  left_join(depletion, by = c("Year" = "year", "County" = "county")) |> 
-  # Pivot to wide format
-  pivot_wider(
-    id_cols = c(Year, County, depletion_ft),
-    names_from = `Data Item`,
-    values_from = Value
-  ) |> 
-  # Select and rename needed variables
-  select(
-    year = Year, 
-    county = County,
-    depletion_ft,
-    irrigated_rent = `RENT, CASH, CROPLAND, IRRIGATED - EXPENSE, MEASURED IN $ / ACRE`,
-    nonirrigated_rent = `RENT, CASH, CROPLAND, NON-IRRIGATED - EXPENSE, MEASURED IN $ / ACRE`
-  ) |> 
-  # Calculate rental value of water in ag
-  mutate(
-    rental_value = irrigated_rent - nonirrigated_rent,
-    rental_value_depletion = rental_value / depletion_ft
-  ) |> 
+county_depletion = depletion_base |> 
+  group_by(county, year) |> 
+  summarize(depletion_ft = median(depletion_ft, na.rm = TRUE), .groups = "drop")
+
+basin_depletion = depletion_base |> 
+  group_by(year) |> 
+  summarize(depletion_ft = median(depletion_ft, na.rm = TRUE), .groups = "drop") |> 
+  mutate(county = "GSL Basin")
+
+depletion = rbind(county_depletion, basin_depletion) |> 
   right_join(combos, by = c("year", "county"))
 
-# Calculate rental value of water per acre for each county and year
-mt_rental_value = mt_cash_rents_raw |> 
-  mutate(County = str_to_title(County), Value = as.character(Value)) |> 
+county_cash_rents = cash_rents_raw |> 
+  mutate(year = as.numeric(year), county = str_to_title(county_name)) |> 
+  select(county, year, value_type = short_desc, value = Value)
+
+basin_cash_rents = cash_rents_raw |> 
+  mutate(year = as.numeric(year)) |> 
+  group_by(year, value_type = short_desc) |> 
+  summarize(value = mean(Value, na.rm = TRUE), .groups = "drop") |> 
+  mutate(county = "GSL Basin")
+
+cash_rents = rbind(county_cash_rents, basin_cash_rents) |> 
+  right_join(combos, by = c("year", "county"))
+
+# ==== CALCULATE RENTAL VALUE OF WATER =========================================
+
+rental_value = cash_rents |> 
+  left_join(depletion, by = c("year", "county")) |> 
   # Pivot to wide format
   pivot_wider(
-    id_cols = c(Year, County),
-    names_from = `Data Item`,
-    values_from = Value
+    id_cols = c(year, county, depletion_ft),
+    names_from = value_type,
+    values_from = value
   ) |> 
-  # Select and rename needed variables
   select(
-    year = Year, 
-    county = County,
+    year,
+    county,
     irrigated_rent = `RENT, CASH, CROPLAND, IRRIGATED - EXPENSE, MEASURED IN $ / ACRE`,
-    nonirrigated_rent = `RENT, CASH, CROPLAND, NON-IRRIGATED - EXPENSE, MEASURED IN $ / ACRE`
+    nonirrigated_rent = `RENT, CASH, CROPLAND, NON-IRRIGATED - EXPENSE, MEASURED IN $ / ACRE`,
+    depletion_ft
   ) |> 
-  # Calculate rental value of water in ag
   mutate(
-    irrigated_rent = as.character(irrigated_rent),
-    nonirrigated_rent = as.character(nonirrigated_rent),
-    irrigated_rent = if_else(irrigated_rent == "NULL", NA, irrigated_rent) |> as.numeric(),
-    nonirrigated_rent = if_else(nonirrigated_rent == "NULL", NA, nonirrigated_rent) |> as.numeric(),
-    rental_value = irrigated_rent - nonirrigated_rent
+    rental_value = irrigated_rent - nonirrigated_rent,
+    rental_value_af = rental_value / depletion_ft
   )
 
 # ==== SAVE ====================================================================
